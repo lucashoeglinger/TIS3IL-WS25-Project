@@ -6,6 +6,10 @@ import glob
 import os
 import statsmodels.api as sm
 import numpy as np
+from datetime import datetime, timedelta
+import pandas as pd
+
+from meteostat import Stations, Point, Daily, Monthly
 
 def predict_neural(enc_length, model_paths="../ckpt", level=[95]):
     """
@@ -63,3 +67,27 @@ def predict_ml(enc_length, path_to_pkl="../pkl", level=[95]):
     Y_HAT = mlf.predict(h=enc_length, level=level)
 
     return Y_HAT
+
+
+def fetch_data(output_path="weather.csv", coords=[15.46257643, 48.38228155],
+               mode="daily", start_date=datetime(1970,1,1), end_date=datetime(2026,12,4)):
+    station = Point(coords[1], coords[0])  # lat, lon
+
+    frames = []
+    current = start_date
+    while current < end_date:
+        chunk_end = min(current + timedelta(days=3652), end_date)
+        if mode == "daily":
+            chunk = Daily(station, current, chunk_end)
+        elif mode == "monthly":
+            chunk = Monthly(station, current, chunk_end)
+        else:
+            raise ValueError("Only 'daily' and 'monthly' supported")
+        df = chunk.fetch()
+        if df is not None and not df.empty:
+            frames.append(df)
+        current = chunk_end
+
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    df.to_csv(output_path, index=False)
+    return df   
