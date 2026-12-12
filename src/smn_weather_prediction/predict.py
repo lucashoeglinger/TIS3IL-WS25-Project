@@ -1,22 +1,25 @@
-"""Weather data download, preprocessing and forecasting helpers.
+"""Weather data download, leak-free preprocessing, and forecasting helpers.
 
 Main entry point: :func:`fetch_data` -- downloads daily Meteostat data for a
-location and returns it cleaned and imputed.
+location and returns it cleaned, gap-filled, and ready for time series modeling.
 """
 
 from __future__ import annotations
 
+import glob
 import os
 import warnings
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Iterable, Optional, Sequence, Tuple, Union
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import pandas as pd
 from meteostat import Daily, Monthly, Point
 from sklearn.ensemble import RandomForestRegressor
 
 __all__ = [
+    "WeatherPreprocessor",
     "fetch_data",
     "preprocess_weather",
     "predict_neural",
@@ -27,6 +30,7 @@ __all__ = [
 DEFAULT_DROP_COLUMNS = ("tsun", "wpgt", "wdir")
 DEFAULT_WSPD_PREDICTORS = ("tavg", "tmin", "tmax", "pres", "prcp", "snow")
 _CHUNK_DAYS = 3652  # Meteostat requests are fetched in ~10-year chunks
+
 
 def fetch_data(
     coords: Sequence[float] = (15.46257643, 48.38228155),
@@ -54,13 +58,8 @@ def fetch_data(
     output_path
         If given, the returned DataFrame is written to this CSV (date index kept).
     **preprocess_kwargs
-        Forwarded to :func:`preprocess_weather` (e.g. ``drop_pressure=False``,
-        ``snow_gap_ranges=[...]``, ``n_estimators=100``).
-
-    Returns
-    -------
-    pandas.DataFrame
-        Data indexed by date.
+        Forwarded to :func:`preprocess_weather` (e.g., ``train_end_date="2020-12-31"``,
+        ``drop_pressure=False``, ``add_missing_flags=True``).
     """
     if mode == "monthly" and preprocess:
         raise ValueError(
@@ -102,7 +101,7 @@ def _download(
         chunk = source(station, current, chunk_end).fetch()
         if chunk is not None and not chunk.empty:
             frames.append(chunk)
-        current = chunk_end + timedelta(days=1)  # next chunk starts the day after
+        current = chunk_end + timedelta(days=1)
 
     if not frames:
         raise ValueError(
@@ -111,8 +110,9 @@ def _download(
         )
     return pd.concat(frames)
 
+
 def _prepare_index(df: pd.DataFrame) -> pd.DataFrame:
-    """Return a copy with a sorted, de-duplicated DatetimeIndex."""
+    """Return a copy with a sorted, de-duplicated, continuous daily DatetimeIndex."""
     df = df.copy()
     if not isinstance(df.index, pd.DatetimeIndex):
         for col in ("time", "date"):
@@ -125,180 +125,298 @@ def _prepare_index(df: pd.DataFrame) -> pd.DataFrame:
                 "Input needs a DatetimeIndex or a 'time'/'date' column. "
                 "Note: a CSV saved with index=False has lost its dates."
             )
+
+    df.index = pd.to_datetime(df.index).normalize()
     df = df[~df.index.duplicated(keep="first")].sort_index()
+
+    # Reindex to a strict daily calendar so missing dates become explicit NaNs
+    full_idx = pd.date_range(df.index.min(), df.index.max(), freq="D")
+    df = df.reindex(full_idx)
+    df.index.name = "date"
     return df
 
 
-def _fill_tavg(df: pd.DataFrame) -> pd.DataFrame:
-    """Fill missing tavg with (tmin + tmax) / 2."""
-    if {"tavg", "tmin", "tmax"} <= set(df.columns):
-        df["tavg"] = pd.to_numeric(df["tavg"], errors="coerce")
-        df["tavg"] = df["tavg"].fillna((df["tmin"] + df["tmax"]) / 2)
-    return df
+def _build_doy_climatology(series: pd.Series) -> pd.Series:
+    """Compute a complete 1..366 day-of-year climatology with leap-day fallback."""
+    doy = series.index.dayofyear
+    clim = series.groupby(doy).mean()
+    # Ensure all 366 days exist (handles Feb 29 if missing in training years)
+    clim = clim.reindex(range(1, 367)).interpolate(method="linear").bfill().ffill()
+    return clim
 
 
-def _fill_pressure(
-    df: pd.DataFrame, min_days_per_year: int = 300, smooth_window: int = 30
-) -> pd.DataFrame:
-    """Fill missing pressure with the day-of-year mean of well-covered years,
-    then smooth with a centred rolling mean."""
-    if "pres" not in df.columns or df["pres"].notna().sum() == 0:
+class WeatherPreprocessor:
+    """Leak-free time series weather imputer supporting fit/transform splits."""
+
+    def __init__(
+        self,
+        drop_columns: Sequence[str] = DEFAULT_DROP_COLUMNS,
+        drop_pressure: bool = True,
+        min_pressure_days: int = 300,
+        short_gap_limit: int = 3,
+        wspd_predictors: Sequence[str] = DEFAULT_WSPD_PREDICTORS,
+        n_estimators: int = 300,
+        random_state: int = 42,
+        n_jobs: Optional[int] = None,
+        snow_gap_ranges: Optional[Iterable[Tuple[str, str]]] = None,
+        add_missing_flags: bool = True,
+    ) -> None:
+        self.drop_columns = tuple(drop_columns)
+        self.drop_pressure = drop_pressure
+        self.min_pressure_days = min_pressure_days
+        self.short_gap_limit = short_gap_limit
+        self.wspd_predictors = tuple(wspd_predictors)
+        self.n_estimators = n_estimators
+        self.random_state = random_state
+        self.n_jobs = n_jobs
+        self.snow_gap_ranges = list(snow_gap_ranges) if snow_gap_ranges else None
+        self.add_missing_flags = add_missing_flags
+
+        # Learned states populated during .fit()
+        self.climatologies_: Dict[str, pd.Series] = {}
+        self.medians_: Dict[str, float] = {}
+        self.wspd_model_: Optional[RandomForestRegressor] = None
+        self.wspd_cols_: List[str] = []
+        self._is_fitted: bool = False
+
+    def _clean_base_columns(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Standardize index, drop unused columns, and enforce numeric types."""
+        df = _prepare_index(df)
+        df = df.drop(columns=[c for c in self.drop_columns if c in df.columns])
+        for col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
         return df
 
-    doy, year = df.index.dayofyear, df.index.year
-    coverage = df["pres"].notna().groupby(year).sum()
-    usable_years = coverage[coverage > min_days_per_year].index
+    def fit(self, data: Union[pd.DataFrame, str, Path]) -> "WeatherPreprocessor":
+        """Learn climatologies, medians, and wind-speed model on training data only."""
+        if isinstance(data, (str, Path)):
+            data = pd.read_csv(data)
 
-    if len(usable_years) == 0:
-        warnings.warn(
-            f"No year has more than {min_days_per_year} pressure observations; "
-            "skipping climatology imputation for 'pres'."
-        )
+        df = self._clean_base_columns(data)
+
+        # 1. Temperature climatologies (tmin, tmax, tavg)
+        for col in ("tmin", "tmax"):
+            if col in df.columns and df[col].notna().any():
+                self.climatologies_[col] = _build_doy_climatology(df[col])
+                self.medians_[col] = float(df[col].median())
+
+        if "tavg" in df.columns:
+            tavg_temp = df["tavg"].copy()
+            if {"tmin", "tmax"} <= set(df.columns):
+                tavg_temp = tavg_temp.fillna((df["tmin"] + df["tmax"]) / 2)
+            if tavg_temp.notna().any():
+                self.climatologies_["tavg"] = _build_doy_climatology(tavg_temp)
+                self.medians_["tavg"] = float(tavg_temp.median())
+
+        # 2. Pressure climatology (from well-covered years only)
+        if "pres" in df.columns and df["pres"].notna().any():
+            coverage = df["pres"].notna().groupby(df.index.year).sum()
+            usable_years = coverage[coverage > self.min_pressure_days].index
+            if len(usable_years) > 0:
+                pres_sub = df.loc[df.index.year.isin(usable_years), "pres"]
+                self.climatologies_["pres"] = _build_doy_climatology(pres_sub)
+                self.medians_["pres"] = float(pres_sub.median())
+            else:
+                warnings.warn(
+                    f"No training year has > {self.min_pressure_days} pressure rows; "
+                    "using overall median fallback for 'pres'."
+                )
+                self.medians_["pres"] = float(df["pres"].median())
+
+        # 3. Snow climatology
+        if "snow" in df.columns and df["snow"].notna().any():
+            self.climatologies_["snow"] = _build_doy_climatology(df["snow"])
+            self.medians_["snow"] = float(df["snow"].median())
+
+        # 4. Precipitation fallback (always 0.0 for missing rain)
+        if "prcp" in df.columns:
+            self.medians_["prcp"] = 0.0
+
+        # 5. Train Random Forest for wind speed on clean training predictors
+        if "wspd" in df.columns and df["wspd"].notna().any():
+            self.wspd_cols_ = [
+                c for c in self.wspd_predictors if c in df.columns and df[c].notna().any()
+            ]
+            if self.wspd_cols_:
+                X_train = self._impute_predictors_only(df)
+                known = df["wspd"].notna()
+                self.wspd_model_ = RandomForestRegressor(
+                    n_estimators=self.n_estimators,
+                    random_state=self.random_state,
+                    n_jobs=self.n_jobs,
+                )
+                self.wspd_model_.fit(X_train.loc[known, self.wspd_cols_], df.loc[known, "wspd"])
+                self.medians_["wspd"] = float(df["wspd"].median())
+            else:
+                warnings.warn("No usable predictors for 'wspd'; will use median fallback.")
+                self.medians_["wspd"] = float(df["wspd"].median())
+
+        self._is_fitted = True
+        return self
+
+    def _impute_predictors_only(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Apply deterministic physics/climatology imputation to non-wspd columns."""
+        out = df.copy()
+        doy = pd.Series(out.index.dayofyear, index=out.index)
+
+        # --- Temperature (tmin, tmax): short linear interp -> DOY climatology ---
+        for col in ("tmin", "tmax"):
+            if col in out.columns:
+                out[col] = out[col].interpolate(
+                    method="linear", limit=self.short_gap_limit, limit_area="inside"
+                )
+                if col in self.climatologies_:
+                    out[col] = out[col].fillna(doy.map(self.climatologies_[col]))
+                if col in self.medians_:
+                    out[col] = out[col].fillna(self.medians_[col])
+
+        # --- Average Temperature (tavg): exact physical formula first ---
+        if "tavg" in out.columns:
+            if {"tmin", "tmax"} <= set(out.columns):
+                out["tavg"] = out["tavg"].fillna((out["tmin"] + out["tmax"]) / 2)
+            out["tavg"] = out["tavg"].interpolate(
+                method="linear", limit=self.short_gap_limit, limit_area="inside"
+            )
+            if "tavg" in self.climatologies_:
+                out["tavg"] = out["tavg"].fillna(doy.map(self.climatologies_["tavg"]))
+            if "tavg" in self.medians_:
+                out["tavg"] = out["tavg"].fillna(self.medians_["tavg"])
+
+        # --- Precipitation (prcp): fill missing days with 0.0 (never interpolate) ---
+        if "prcp" in out.columns:
+            out["prcp"] = out["prcp"].fillna(0.0)
+
+        # --- Pressure (pres): short interp -> DOY climatology -> median ---
+        if "pres" in out.columns:
+            out["pres"] = out["pres"].interpolate(
+                method="linear", limit=self.short_gap_limit, limit_area="inside"
+            )
+            if "pres" in self.climatologies_:
+                out["pres"] = out["pres"].fillna(doy.map(self.climatologies_["pres"]))
+            if "pres" in self.medians_:
+                out["pres"] = out["pres"].fillna(self.medians_["pres"])
+
+        # --- Snow depth (snow): short ffill -> DOY climatology -> 0.0 ---
+        if "snow" in out.columns:
+            if self.snow_gap_ranges is None:
+                mask = out["snow"].isna()
+            else:
+                mask = pd.Series(False, index=out.index)
+                for start, end in self.snow_gap_ranges:
+                    mask |= (out.index >= pd.Timestamp(start)) & (out.index <= pd.Timestamp(end))
+
+            # Short persistence forward-fill for snowpack
+            ffilled = out["snow"].ffill(limit=self.short_gap_limit)
+            out["snow"] = out["snow"].where(~mask, ffilled)
+
+            # Remaining masked gaps filled with climatology
+            if "snow" in self.climatologies_:
+                still_missing = mask & out["snow"].isna()
+                out["snow"] = out["snow"].where(~still_missing, doy.map(self.climatologies_["snow"]))
+
+            out["snow"] = out["snow"].fillna(0.0)
+
+        return out
+
+    def transform(self, data: Union[pd.DataFrame, str, Path]) -> pd.DataFrame:
+        """Impute missing values using parameters learned during .fit()."""
+        if not self._is_fitted:
+            raise RuntimeError("Call .fit() on training data before calling .transform().")
+
+        if isinstance(data, (str, Path)):
+            data = pd.read_csv(data)
+
+        df = self._clean_base_columns(data)
+
+        # Record missingness indicators BEFORE imputation
+        missing_flags: Dict[str, pd.Series] = {}
+        if self.add_missing_flags:
+            for col in df.columns:
+                if col == "pres" and self.drop_pressure:
+                    continue
+                if df[col].isna().any():
+                    missing_flags[f"{col}_was_missing"] = df[col].isna().astype("int8")
+
+        # Impute all predictor variables
+        df = self._impute_predictors_only(df)
+
+        # Impute wind speed using trained Random Forest
+        if "wspd" in df.columns and df["wspd"].isna().any():
+            missing_wspd = df["wspd"].isna()
+            if self.wspd_model_ is not None and self.wspd_cols_:
+                df.loc[missing_wspd, "wspd"] = self.wspd_model_.predict(
+                    df.loc[missing_wspd, self.wspd_cols_]
+                )
+            elif "wspd" in self.medians_:
+                df["wspd"] = df["wspd"].fillna(self.medians_["wspd"])
+
+        # Drop pressure if configured (after it helped predict wspd)
+        if self.drop_pressure and "pres" in df.columns:
+            df = df.drop(columns=["pres"])
+
+        # Attach missingness indicator flags
+        if missing_flags:
+            flags_df = pd.DataFrame(missing_flags, index=df.index)
+            df = pd.concat([df, flags_df], axis=1)
+
         return df
 
-    in_usable = year.isin(usable_years)
-    clim = df.loc[in_usable, "pres"].groupby(doy[in_usable]).mean()
-    filled = df["pres"].fillna(pd.Series(doy, index=df.index).map(clim))
-    df["pres"] = filled.rolling(smooth_window, center=True, min_periods=1).mean()
-    return df
+    def fit_transform(
+        self,
+        data: Union[pd.DataFrame, str, Path],
+        train_end_date: Optional[Union[str, pd.Timestamp]] = None,
+    ) -> pd.DataFrame:
+        """Fit on the training portion (up to ``train_end_date``) and transform all data."""
+        if isinstance(data, (str, Path)):
+            data = pd.read_csv(data)
 
+        prepared = _prepare_index(data)
+        if train_end_date is not None:
+            train_slice = prepared.loc[: pd.Timestamp(train_end_date)]
+            if train_slice.empty:
+                raise ValueError(f"No data found on or before train_end_date={train_end_date}.")
+            self.fit(train_slice)
+        else:
+            self.fit(prepared)
 
-def _fill_wspd(
-    df: pd.DataFrame,
-    predictors: Sequence[str],
-    n_estimators: int = 300,
-    random_state: int = 42,
-    smooth_window: int = 3,
-    n_jobs: Optional[int] = None,
-) -> pd.DataFrame:
-    """Fill missing wind speed with a random forest trained on other variables."""
-    if "wspd" not in df.columns or df["wspd"].isna().sum() == 0:
-        return df
-    if df["wspd"].notna().sum() == 0:
-        warnings.warn("'wspd' has no observations; cannot train imputation model.")
-        return df
-
-    cols = [c for c in predictors if c in df.columns and df[c].notna().any()]
-    if not cols:
-        warnings.warn("No usable predictors for 'wspd'; skipping imputation.")
-        return df
-
-    X = df[cols].apply(pd.to_numeric, errors="coerce")
-    X = X.ffill().bfill()
-    X = X.fillna(X.mean())
-
-    known = df["wspd"].notna()
-    model = RandomForestRegressor(
-        n_estimators=n_estimators, random_state=random_state, n_jobs=n_jobs
-    )
-    model.fit(X[known], df.loc[known, "wspd"])
-    df.loc[~known, "wspd"] = model.predict(X[~known])
-
-    df["wspd"] = df["wspd"].rolling(smooth_window, center=True, min_periods=1).mean()
-    return df
-
-
-def _fill_snow(
-    df: pd.DataFrame,
-    gap_ranges: Optional[Iterable[Tuple[str, str]]] = None,
-    smooth_window: int = 7,
-) -> pd.DataFrame:
-    """Fill snow depth with the day-of-year mean of all observed days.
-
-    If ``gap_ranges`` is given, only those (start, end) date ranges are filled
-    (as in the original notebook). Otherwise every missing day is filled.
-    """
-    if "snow" not in df.columns or df["snow"].notna().sum() == 0:
-        return df
-
-    doy = pd.Series(df.index.dayofyear, index=df.index)
-    clim = df["snow"].groupby(doy).mean()
-    climatology = doy.map(clim)
-
-    if gap_ranges is None:
-        mask = df["snow"].isna()
-    else:
-        mask = pd.Series(False, index=df.index)
-        for start, end in gap_ranges:
-            mask |= (df.index >= pd.Timestamp(start)) & (df.index <= pd.Timestamp(end))
-
-    df["snow"] = df["snow"].where(~mask, climatology)
-    df["snow"] = df["snow"].rolling(smooth_window, center=True, min_periods=1).mean()
-    return df
+        return self.transform(prepared)
 
 
 def preprocess_weather(
     data: Union[pd.DataFrame, str, Path],
     *,
+    train_end_date: Optional[Union[str, pd.Timestamp]] = None,
     drop_columns: Sequence[str] = DEFAULT_DROP_COLUMNS,
     drop_pressure: bool = True,
     min_pressure_days: int = 300,
+    short_gap_limit: int = 3,
     wspd_predictors: Sequence[str] = DEFAULT_WSPD_PREDICTORS,
     n_estimators: int = 300,
     random_state: int = 42,
     n_jobs: Optional[int] = None,
     snow_gap_ranges: Optional[Iterable[Tuple[str, str]]] = None,
+    add_missing_flags: bool = True,
     output_path: Optional[Union[str, Path]] = None,
 ) -> pd.DataFrame:
-    """Clean and impute a daily Meteostat weather dataset.
+    """Clean and impute a daily Meteostat dataset safely for time series modeling.
 
-    Steps (in order):
-      1. Drop sparse/empty columns (``drop_columns``).
-      2. ``tavg``: fill gaps with ``(tmin + tmax) / 2``.
-      3. ``pres``: fill gaps with a day-of-year climatology built from years with
-         more than ``min_pressure_days`` observations, then smooth (30-day window).
-      4. ``wspd``: fill gaps with a random forest trained on ``wspd_predictors``,
-         then smooth (3-day window).
-      5. ``snow``: fill gaps with a day-of-year climatology, then smooth (7-day window).
-      6. Optionally drop ``pres`` (``drop_pressure``) -- the original analysis found
-         its imputation unreliable, but it is still used as a predictor in step 4.
-
-    Parameters
-    ----------
-    data
-        Daily weather DataFrame (DatetimeIndex, or a 'time'/'date' column), or a
-        path to a CSV containing one.
-    drop_columns
-        Columns to remove if present.
-    drop_pressure
-        Drop ``pres`` from the result after it has been used for imputation.
-    min_pressure_days
-        A year counts as "complete" for the pressure climatology if it has more
-        than this many observations.
-    wspd_predictors
-        Columns used to predict missing wind speed.
-    n_estimators, random_state, n_jobs
-        Random forest settings.
-    snow_gap_ranges
-        Optional list of ``(start, end)`` date strings. If given, snow is only
-        imputed inside these ranges; if ``None``, all missing days are imputed.
-    output_path
-        If given, the result is written to this CSV (the date index is kept).
-
-    Returns
-    -------
-    pandas.DataFrame
-        The cleaned dataset with a DatetimeIndex.
+    Pass ``train_end_date`` (e.g. ``"2021-12-31"``) so climatologies and the
+    wind-speed Random Forest are fit strictly on training data without leaking
+    future validation/test values.
     """
-    if isinstance(data, (str, Path)):
-        data = pd.read_csv(data)
-
-    df = _prepare_index(data)
-    df = df.drop(columns=[c for c in drop_columns if c in df.columns])
-
-    df = _fill_tavg(df)
-    df = _fill_pressure(df, min_days_per_year=min_pressure_days)
-    df = _fill_wspd(
-        df,
-        predictors=wspd_predictors,
+    processor = WeatherPreprocessor(
+        drop_columns=drop_columns,
+        drop_pressure=drop_pressure,
+        min_pressure_days=min_pressure_days,
+        short_gap_limit=short_gap_limit,
+        wspd_predictors=wspd_predictors,
         n_estimators=n_estimators,
         random_state=random_state,
         n_jobs=n_jobs,
+        snow_gap_ranges=snow_gap_ranges,
+        add_missing_flags=add_missing_flags,
     )
-    df = _fill_snow(df, gap_ranges=snow_gap_ranges)
-
-    if drop_pressure and "pres" in df.columns:
-        df = df.drop(columns="pres")
+    df = processor.fit_transform(data, train_end_date=train_end_date)
 
     if output_path is not None:
         output_path = Path(output_path)
@@ -308,57 +426,30 @@ def preprocess_weather(
     return df
 
 
-def predict_neural(enc_length, model_paths="../ckpt", level=(95,)):
-    """
-    Predicts future values and prediction intervals using NeuralForecast models.
-
-    -------Params-------
-    enc_length int: The number of steps to predict in the future.
-    model_paths str: Path to saved NeuralForecast models.
-    level sequence[int]: Confidence levels (e.g., [95] for a 95% interval).
-    """
+def predict_neural(enc_length: int, model_paths: str = "../ckpt", level: Sequence[int] = (95,)):
+    """Predict future values and prediction intervals using NeuralForecast models."""
     from neuralforecast import NeuralForecast
 
     nf = NeuralForecast.load(path=model_paths, allow_pickle=True)
     return nf.predict(h=enc_length, level=list(level))
 
 
-def predict_stats(enc_length, path_to_pkl="../pkl", alpha=0.05):
-    """
-    Makes predictions and calculates confidence intervals for statsmodels models.
-
-    -----Params------
-    enc_length int: The number of steps to predict into the future.
-    path_to_pkl str: Path to all `.pkl` files.
-    alpha float: Significance level (0.05 = 95% confidence interval).
-
-    -----Returns-----
-    results dict: Dictionary mapping model names to tuples of (forecast, conf_int).
-    """
-    import glob
-
+def predict_stats(enc_length: int, path_to_pkl: str = "../pkl", alpha: float = 0.05):
+    """Make predictions and calculate confidence intervals for statsmodels models."""
     import statsmodels.api as sm
 
     results = {}
     for path in glob.glob(os.path.join(path_to_pkl, "*.pkl")):
         name = os.path.splitext(os.path.basename(path))[0]
         model = sm.load(path)
-
         fc_obj = model.get_forecast(steps=enc_length)
         results[name] = (fc_obj.predicted_mean, fc_obj.conf_int(alpha=alpha))
 
     return results
 
 
-def predict_ml(enc_length, path_to_pkl="../pkl", level=(95,)):
-    """
-    Makes predictions and calculates prediction intervals for MLForecast models.
-
-    -----Params------
-    enc_length int: The number of steps to predict into the future.
-    path_to_pkl str: Path to saved MLForecast directory.
-    level sequence[int]: Confidence levels (e.g., [95] for a 95% interval).
-    """
+def predict_ml(enc_length: int, path_to_pkl: str = "../pkl", level: Sequence[int] = (95,)):
+    """Make predictions and calculate prediction intervals for MLForecast models."""
     from mlforecast import MLForecast
 
     mlf = MLForecast.load(path_to_pkl)
