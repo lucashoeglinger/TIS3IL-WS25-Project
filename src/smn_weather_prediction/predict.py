@@ -441,8 +441,16 @@ def _load(path: str):
 
 def predict_neural(enc_length: int, model_paths: str = "../ckpt", level: Sequence[int] | None = (95,), df=None):
     """Predict future values and prediction intervals using NeuralForecast models."""
-    nf = _load(str(model_paths))
-    return nf.predict(df=df, h=enc_length, level=None if level is None else list(level))
+    from IPython.utils.capture import capture_output
+
+    previous = logging.root.manager.disable
+    logging.disable(logging.INFO)          # hides INFO log lines; warnings still show
+    try:
+        with capture_output():             # hides prints and progress bars
+            nf = _load(str(model_paths))
+            return nf.predict(df=df, h=enc_length, level=None if level is None else list(level))
+    finally:
+        logging.disable(previous)
 
 
 def predict_stats(enc_length: int, path_to_pkl: str = "../pkl", alpha: float = 0.05):
