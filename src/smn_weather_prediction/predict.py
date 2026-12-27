@@ -432,13 +432,10 @@ def _load(path):
     return NeuralForecast.load(path=path, allow_pickle=True)
 
 
-def predict_neural(enc_length: int, model_paths: str = "../ckpt", level: Sequence[int] = (95,), df=None):
-    """Predict future values and prediction intervals using NeuralForecast models.
-
-    df: history to forecast from (unique_id, ds, y). None uses the data saved with the model.
-    """
-    nf = _load(str(model_paths))
-    return nf.predict(df=df, h=enc_length, level=list(level))
+def predict_neural(enc_length: int, model_paths: str = "../ckpt", level: Sequence[int] | None = (95,), df=None):
+    """Predict future values and prediction intervals using NeuralForecast models."""
+    nf = _load(model_paths)
+    return nf.predict(df=df, h=enc_length, level=None if level is None else list(level))
 
 
 def predict_stats(enc_length: int, path_to_pkl: str = "../pkl", alpha: float = 0.05):
