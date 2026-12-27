@@ -441,7 +441,7 @@ def _load(path: str):
 
 def predict_neural(enc_length: int, model_paths: str = "../ckpt", level: Sequence[int] | None = (95,), df=None):
     """Predict future values and prediction intervals using NeuralForecast models."""
-    nf = _load(model_paths)
+    nf = _load(str(model_paths))
     return nf.predict(df=df, h=enc_length, level=None if level is None else list(level))
 
 
