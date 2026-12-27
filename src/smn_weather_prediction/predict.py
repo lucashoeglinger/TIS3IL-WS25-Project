@@ -19,6 +19,7 @@ from meteostat import Daily, Monthly, Point
 from sklearn.ensemble import RandomForestRegressor
 
 from functools import lru_cache
+import logging
 
 __all__ = [
     "WeatherPreprocessor",
@@ -426,10 +427,16 @@ def preprocess_weather(
         df.to_csv(output_path)
 
     return df
-@lru_cache(maxsize=2)
-def _load(path):    
+
+@lru_cache(maxsize=1)
+def _load(path: str):
     from neuralforecast import NeuralForecast
-    return NeuralForecast.load(path=path, allow_pickle=True)
+    for name in ("pytorch_lightning", "lightning.pytorch"):
+        logging.getLogger(name).setLevel(logging.ERROR)
+    nf = NeuralForecast.load(path=path, allow_pickle=True)
+    for m in nf.models:
+        m.trainer_kwargs.update(enable_progress_bar=False, enable_model_summary=False, logger=False)
+    return nf
 
 
 def predict_neural(enc_length: int, model_paths: str = "../ckpt", level: Sequence[int] | None = (95,), df=None):
