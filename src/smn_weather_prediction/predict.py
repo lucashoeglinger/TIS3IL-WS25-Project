@@ -473,3 +473,77 @@ def predict_ml(enc_length: int, path_to_pkl: str = "../pkl", level: Sequence[int
 
     mlf = MLForecast.load(path_to_pkl)
     return mlf.predict(h=enc_length, level=list(level))
+
+
+def fit_neural(
+    df: pd.DataFrame,
+    h: int,
+    model_path: Union[str, Path] = "../ckpt",
+    input_size: int = 30,
+    max_steps: int = 500,
+    freq: str = "D",
+    val_size: int = 0,
+    level: Sequence[int] | None = (95,),
+    gru_kwargs: Optional[Dict] = None,
+    overwrite: bool = True,
+):
+    """Train a GRU model with NeuralForecast and save/add it to ``model_path``.
+
+    Parameters
+    ----------
+    df
+        Training DataFrame in NeuralForecast format (columns: ``unique_id``, ``ds``, ``y``).
+    h
+        Forecast horizon (must match existing models in ``model_path`` if adding to one).
+    model_path
+        Directory where the NeuralForecast checkpoint is stored.
+    input_size
+        Number of past time steps used by the GRU as input.
+    max_steps
+        Maximum number of training steps.
+    freq
+        Pandas frequency string (default ``"D"`` for daily).
+    val_size
+        Number of validation steps passed to ``nf.fit``.
+    level
+        Confidence interval levels for the default MQLoss (e.g., ``(95,)``).
+        Pass ``None`` to use the GRU's default loss.
+    gru_kwargs
+        Extra keyword arguments forwarded to ``neuralforecast.models.GRU``
+        (e.g., ``{"hidden_size": 128, "dropout": 0.1, "learning_rate": 1e-3}``).
+    overwrite
+        Passed to ``NeuralForecast.save(overwrite=...)``.
+    """
+    from neuralforecast import NeuralForecast
+    from neuralforecast.losses.pytorch import MQLoss
+    from neuralforecast.models import GRU
+
+    model_path = Path(model_path)
+    kwargs = dict(gru_kwargs or {})
+
+    if level is not None and "loss" not in kwargs:
+        kwargs["loss"] = MQLoss(level=list(level))
+
+    gru = GRU(
+        h=h,
+        input_size=input_size,
+        max_steps=max_steps,
+        **kwargs,
+    )
+
+    nf = NeuralForecast(models=[gru], freq=freq)
+    nf.fit(df=df, val_size=val_size)
+
+    if model_path.exists() and any(model_path.iterdir()):
+        existing_nf = NeuralForecast.load(path=str(model_path), allow_pickle=True)
+        existing_nf.models.append(gru)
+        # Keep the fitted dataset/scalers synced if needed
+        existing_nf.save(path=str(model_path), overwrite=overwrite, save_dataset=True)
+        result_nf = existing_nf
+    else:
+        model_path.mkdir(parents=True, exist_ok=True)
+        nf.save(path=str(model_path), overwrite=overwrite, save_dataset=True)
+        result_nf = nf
+
+    _load.cache_clear()
+    return result_nf
